@@ -43,6 +43,18 @@ func TestWhatIsNotACertificateIsRefusedBeforeAnythingIsDialled(t *testing.T) {
 	}
 }
 
+func TestOneGoodAndOneBrokenCertificateIsRefused(t *testing.T) {
+	root := readPEM(t, "testdata/isrg-root-x1.pem")
+	broken := "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+	for _, ca := range []string{root + "\n" + broken, broken + "\n" + root} {
+		_, err := Create(tlsConfig(t, ca))
+		pe := asPep(err)
+		if pe == nil || !strings.Contains(pe.Error(), "tlsCa") {
+			t.Fatal("a broken block beside a good one was accepted:", err)
+		}
+	}
+}
+
 func tlsConfig(t *testing.T, ca string) *PepConfig {
 	t.Helper()
 	tag := "tls-" + itoa(int64(tlsNext.Add(1)))

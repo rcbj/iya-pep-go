@@ -9,6 +9,8 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"encoding/xml"
+	"io"
 	"strings"
 	"testing"
 
@@ -54,11 +56,21 @@ func TestBadValuesAreRefused(t *testing.T) {
 		`{"pollIntervalMs":10}`,
 		`{"permitCacheMs":120000}`,
 		`{"application":""}`,
+		// A number written as a float is refused even when it is whole.
+		`{"timeoutMs":1000.0}`,
+		`{"heartbeatIntervalMs":30000.0}`,
+		`{"timeoutMs":1e3}`,
+		`{"permitCacheMs":0.0}`,
+		`{"timeoutMs":-1}`,
 	}
 	for _, extra := range refused {
 		if _, err := readSection(t, extra); err == nil {
 			t.Fatalf("accepted %s", extra)
 		}
+	}
+	whole, err := readSection(t, `{"timeoutMs":1000,"permitCacheMs":0}`)
+	if err != nil || whole.TimeoutMS != 1000 || whole.PermitCacheMS != 0 {
+		t.Fatal("an integer literal was refused", err)
 	}
 	bare, err := readSection(t, `{}`)
 	if err != nil {
@@ -209,6 +221,42 @@ func TestThePIPQueryEscapesAndNamesEachDesignator(t *testing.T) {
 	if !strings.Contains(query, "a&lt;b") || !strings.Contains(query, "subject-kind") || !strings.Contains(query, `AttributeId="dept"`) {
 		t.Fatal(query)
 	}
+	// The query must be well-formed XML, not merely hold the right text.
+	if err := wellFormed(query); err != nil {
+		t.Fatalf("%v: %s", err, query)
+	}
+	if wellFormed("<a><b></a>") == nil {
+		t.Fatal("the check accepts malformed XML")
+	}
+}
+
+// wellFormed reads every token of text, failing on the first error or on
+// anything but exactly one root element.
+func wellFormed(text string) error {
+	decoder := xml.NewDecoder(strings.NewReader(text))
+	depth, roots := 0, 0
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		switch token.(type) {
+		case xml.StartElement:
+			if depth == 0 {
+				roots++
+			}
+			depth++
+		case xml.EndElement:
+			depth--
+		}
+	}
+	if depth != 0 || roots != 1 {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 func TestAPIPAnswerIsReadByDesignatorAndGarbageIsNothing(t *testing.T) {

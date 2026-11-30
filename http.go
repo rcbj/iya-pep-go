@@ -6,6 +6,7 @@ package pep
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/url"
@@ -259,9 +260,20 @@ func trustPool(ca string) (*x509.CertPool, error) {
 	if err != nil || pool == nil {
 		pool = x509.NewCertPool()
 	}
-	joined := strings.Join(blocks, "")
-	if !pool.AppendCertsFromPEM([]byte(joined)) {
-		return nil, NewPepException("config", "tlsCa is not a PEM trust anchor")
+	// Each block is parsed on its own and the first that does not parse
+	// refuses the configuration, as the Rust reference does: AppendCertsFromPEM
+	// over the joined text would succeed if ANY block parsed and silently
+	// drop the rest.
+	for _, text := range blocks {
+		block, _ := pem.Decode([]byte(text))
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil, NewPepException("config", "tlsCa is not a PEM trust anchor")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, NewPepException("config", "tlsCa is not a PEM trust anchor")
+		}
+		pool.AddCert(cert)
 	}
 	return pool, nil
 }
