@@ -17,28 +17,84 @@ Both modes take the same AuthZEN-shaped request. Only a Permit is HTTP 200. Deny
 ## Use
 
 ```go
-cfg, err := new(pep.PepConfig).FromJSON(section, "https://sts.example/realm/shop", "orders")
+import "github.com/rcbj/iya-pep-go"
+
+cfg, err := new(pep.PepConfig).FromMap(section, "https://sts.example/realm/shop", "orders")
 guard, err := pep.Create(cfg)
 err = guard.Start()
 
-decision := guard.Decide(pep.Subject{}.User("alice", claims), pep.Access{}.Of("read", "order", "42"))
-status := decision.HTTPStatus() // 200 for a Permit, 403 for anything else
+subject, err := pep.Subject{}.UserOf("alice", claims) // claims is a map[string]any
+decision := guard.Decide(subject, pep.Access{}.Of("read", "order", "42"))
+switch decision.Kind() {
+case pep.KindPermit:
+	// discharge decision.Obligations(), then serve
+default:
+	// pep.KindDeny or pep.KindUnavailable: 403
+}
+status := decision.HTTPStatus() // or let the PEP choose: 200 for a Permit, 403 for anything else
 
-guard.OnPolicyEvent(payload)
+guard.OnPolicyEventMap(payload) // a verified pep-policies-changed event
 guard.Stop()
 ```
 
-`decide` does not return an error for a PEP failure. No policy held yet, a service that cannot be reached, an engine fault, or a panic while deciding is Unavailable, never a Permit. A missing attribute is a Deny. A processing or syntax error is Unavailable. A Permit whose obligation the host did not declare in `supportedObligations` is a Deny.
+- **The subject** is a claims map the host library builds from its own sign-in. Only the claims the realm's catalogue declares are sent, because the service refuses an evaluation that names any other.
+- **`Decide` never returns an error, and every failure is a 403.** No policy held yet, a service that can't be reached or answers badly, an engine fault, or a panic while deciding is Unavailable, never a Permit. A missing attribute is a Deny. A processing or syntax error is Unavailable.
+- **A cached Permit does not outlive an outage.** In `central` mode with `permitCacheMs`, a failed evaluation or a failed heartbeat drops every cached Permit, and none is served until the service answers an evaluation again.
+- **Obligations:** a Permit carries only obligations of the types named in `supportedObligations`. Anything else turns the Permit into a Deny.
 
-`FromJSON` reads a library's `pep` object. `name` and `assertionKey` are required. `mode` defaults to `local`, `clientId` to `sts-remote-pep`, `pollIntervalMs` to 15000, `fallbackPollMs` to 300000, `heartbeatIntervalMs` to 30000, `decisionRecords` to true, `permitCacheMs` to 0, `signals` to false, and `timeoutMs` to 10000. An unknown member is refused. JSON keys stay camelCase. A legal zero stays zero.
+### Plain Go values, or the package's own JSON
 
-The assertion key is EC P-256 or RSA of at least 2048 bits. The PEP signs an RFC 7523 assertion through `sts-remote-pep` and uses a DPoP-bound token for `xacml:pep`, `xacml:pep-audit`, and `authzen:evaluate`. `KeyThumbprint` is the RFC 7638 thumbprint. `ReloadKey` re-reads a rotated key file.
+A host library holds its configuration, its claims and its events as `map[string]any`, so the package takes them as they are:
+
+| Plain Go values | The package's own JSON types |
+|---|---|
+| `(*PepConfig).FromMap(map[string]any, pdpURL, application)` | `(*PepConfig).FromJSON(*Object, pdpURL, application)` |
+| `Subject{}.UserOf(id, map[string]any)` (an error for a claim `encoding/json` cannot write) | `Subject{}.User(id, *Object)` |
+| `(*Pep).OnPolicyEventMap(map[string]any)` | `(*Pep).OnPolicyEvent(Node)` |
+| `NodeOf(any)`, `ObjectOf(map[string]any)` | `Load`, `ParseObject` |
+
+A value goes through `encoding/json`, so a `float64` holding a whole number (what `json.Unmarshal` gives a number) is an integer, and `1000.5` is refused where an integer is required, as `FromJSON` refuses it.
+
+## The PEP's credential
+
+The PEP is a service account with a key of its own: EC P-256, or RSA of 2048 bits or more. With it, the PEP:
+- signs an RFC 7523 self-assertion through the `sts-remote-pep` client;
+- gets a DPoP-bound token for each audience: `xacml:pep`, `xacml:pep-audit` and `authzen:evaluate`.
+
+The key is generated where the application runs and never leaves it. Only a certificate request goes to iya-sts: the key is certified, and the PEP bound to its application, with the management API's `issue-pep-credential` (`POST /admin-api/xacml/issue-pep-credential`), after the PEP's entry has joined the realm's remote-PEP group, which makes it a service account. Each library's install script (`configure_iya_sts.py --pep`) runs every step. `KeyThumbprint()` is the key's RFC 7638 thumbprint, so the host library can refuse a configuration where the PEP's key is one of its own (`PEMThumbprint` gives the thumbprint of a PEM key). `ReloadKey()` reads a rotated key at once; otherwise the file is checked every 30 seconds.
+
+## Configuration
+
+`FromMap` (or `FromJSON`) reads a library's `pep` section. A member it does not know is refused, JSON keys are camelCase, and a legal zero stays zero. A number must be an integer: `1000.0`, `1e3` and a negative number are refused.
+
+| Member | Default | Range | |
+|---|---|---|---|
+| `name` | (required) | 1 to 128 of `[A-Za-z0-9._-]` | The PEP's service account. |
+| `mode` | `local` | `local` or `central` | `local` pulls the bound application's policies and decides in process; `central` asks the service for every decision. Both are always compiled. |
+| `assertionKey` | (required) | a file | The path of the PEP's private key, in PEM. |
+| `clientId` | `sts-remote-pep` | not empty | The client the assertion is made through. |
+| `pdpUrl` | the library's issuer | an http(s) URL with no query or fragment | The service, with `/realm/<id>`. |
+| `application` | the library's client | not empty | The application the PEP is bound to. |
+| `pollIntervalMs` | 15000 | 1000 to 86400000 | `local` without a signal stream. |
+| `fallbackPollMs` | 300000 | 1000 to 86400000 | `local` with one. |
+| `heartbeatIntervalMs` | 30000 | 1000 to 86400000 | |
+| `decisionRecords` | true | | `local`: each decision is sent to the service's audit log. |
+| `permitCacheMs` | 0 | 0 to 60000 | `central` only; a `local` PEP with a cache is refused. |
+| `signals` | false | | The host hands over `pep-policies-changed` events. |
+| `supportedObligations` | `[]` | strings | Obligation types the application discharges. A Permit carrying any other is a Deny. |
+| `tlsCa` | | PEM certificates | Trust anchors for the service, added to the system roots. A block that is not a certificate refuses the configuration. |
+| `timeoutMs` | 10000 | 100 to 86400000 | Each back-channel request. |
 
 ## Tests
 
 ```sh
 docker build --target test .
 ```
+
+- **The engine:** it must match the reference engine on every case of the pinned corpus (`src/test/resources/corpus/`, iya-sts's `xacml/pep-corpus` version 1).
+- **The AuthZEN mapping:** held to the table the service and the container PEP are held to (`src/test/resources/authzen/`).
+- **Both modes and the control plane:** run against a stub PDP (`central_test.go`, `local_test.go`).
+- **The trust anchors:** `tls_test.go` reads `testdata/`.
 
 The image is `golang:1.27-bookworm`. The OASIS corpus under `src/test/resources/corpus/oasis/` is Apache-2.0; see `src/test/resources/corpus/PROVENANCE.md`.
 
