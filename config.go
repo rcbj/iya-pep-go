@@ -283,22 +283,16 @@ func configNumber(section *Object, key string, fallback int64) (int64, error) {
 	if !ok || v.IsNull() || v.Kind == NodeAbsent {
 		return fallback, nil
 	}
-	if !v.IsNumber() {
+	// Only an integer literal is taken: 1000.0 or 1e3 is refused, as the
+	// Rust reference's as_u64() refuses any number written as a float.
+	if !v.IsNumber() || !v.IsIntegral() {
 		return 0, NewPepException("config", "pep."+key+" must be a non-negative integer")
 	}
-	const maxInt = int64(9_223_372_036_854_775_807)
-	if v.IsIntegral() {
-		n, ok := v.BigInt()
-		if !ok || n.Sign() < 0 || n.BitLen() > 63 {
-			return 0, NewPepException("config", "pep."+key+" must be a non-negative integer")
-		}
-		return n.Int64(), nil
-	}
-	f, ok := v.Float64()
-	if !ok || f != f || f < 0 || f > float64(maxInt) || f != float64(int64(f)) {
+	n, ok := v.BigInt()
+	if !ok || n.Sign() < 0 || n.BitLen() > 63 {
 		return 0, NewPepException("config", "pep."+key+" must be a non-negative integer")
 	}
-	return int64(f), nil
+	return n.Int64(), nil
 }
 
 func configFlag(section *Object, key string, fallback bool) (bool, error) {

@@ -16,6 +16,13 @@ const suppliedID = "urn:sts:xacml:authzen:supplied"
 
 func TestAgreesWithTheSharedAuthzenTable(t *testing.T) {
 	table := authzenTable(t)
+	// A section the table lacks, or holds empty, must fail rather than
+	// pass with zero cases run.
+	for _, section := range []string{"catalogue", "requests", "obligations"} {
+		if len(arrayOf(table, section)) == 0 {
+			t.Fatalf("the table has no %s cases", section)
+		}
+	}
 	var failures []string
 	catalogue := runCatalogue(table, &failures)
 	requests := runRequests(table, &failures)
@@ -206,6 +213,14 @@ func arrayOf(table Node, key string) []Node {
 		return nil
 	}
 	return value.Arr
+}
+
+// memberOf is a member of an object, and nothing for anything else.
+func memberOf(node Node, key string) (Node, bool) {
+	if !node.IsObject() {
+		return Node{}, false
+	}
+	return node.Obj.Get(key)
 }
 
 func caseText(node Node, field string) string {
@@ -400,24 +415,27 @@ func runObligations(table Node, failures *[]string) int {
 		for _, item := range got.Handed {
 			handed = append(handed, item.Kind)
 		}
+		// Every expectation is required: a missing one fails the case
+		// rather than defaulting to the answer a broken PEP would give.
+		var wrong []string
+		if !expect.IsObject() {
+			wrong = append(wrong, "expect missing")
+		}
 		var wantHanded []string
-		if expect.IsObject() {
-			if listed, ok := expect.Obj.Get("handed"); ok && listed.IsArray() {
-				for _, item := range listed.Arr {
-					if item.IsText() {
-						wantHanded = append(wantHanded, item.Str)
-					}
+		if listed, ok := memberOf(expect, "handed"); ok && listed.IsArray() {
+			for _, item := range listed.Arr {
+				if item.IsText() {
+					wantHanded = append(wantHanded, item.Str)
 				}
 			}
+		} else {
+			wrong = append(wrong, "expect.handed missing")
 		}
-		var wrong []string
 		wantDecision := false
-		if expect.IsObject() {
-			if flag, ok := expect.Obj.Get("decision"); ok && flag.IsBool() {
-				wantDecision = flag.Bool
-			} else {
-				wrong = append(wrong, "decision missing")
-			}
+		if flag, ok := memberOf(expect, "decision"); ok && flag.IsBool() {
+			wantDecision = flag.Bool
+		} else {
+			wrong = append(wrong, "expect.decision missing")
 		}
 		if got.Decision != wantDecision {
 			wrong = append(wrong, "decision "+strconv.FormatBool(got.Decision)+", want "+strconv.FormatBool(wantDecision))
@@ -425,15 +443,16 @@ func runObligations(table Node, failures *[]string) int {
 		if strings.Join(handed, ",") != strings.Join(wantHanded, ",") {
 			wrong = append(wrong, "handed "+strings.Join(handed, ",")+", want "+strings.Join(wantHanded, ","))
 		}
-		wantProblems := 0
-		if expect.IsObject() {
-			if n, ok := expect.Obj.Get("problems"); ok && n.IsIntegral() {
-				if v, ok := n.AsInt(); ok {
-					wantProblems = int(v)
-				}
+		wantProblems := -1
+		if n, ok := memberOf(expect, "problems"); ok && n.IsIntegral() {
+			if v, ok := n.AsInt(); ok && v >= 0 {
+				wantProblems = int(v)
 			}
 		}
-		if len(got.ObligationProblems) != wantProblems {
+		if wantProblems < 0 {
+			wrong = append(wrong, "expect.problems missing")
+		}
+		if wantProblems >= 0 && len(got.ObligationProblems) != wantProblems {
 			wrong = append(wrong, strconv.Itoa(len(got.ObligationProblems))+" problem(s), want "+strconv.Itoa(wantProblems))
 		}
 		for index, item := range got.Handed {

@@ -35,10 +35,12 @@ func TestEveryRowOfTheTableIsEnforcedDenyBiased(t *testing.T) {
 			Obligations: obligationIDs(one),
 		}
 		got := OutcomeOf(response, nil, false, false)
-		want := false
-		if flag, ok := one.Obj.Get("deny-biased"); ok && flag.IsBool() {
-			want = flag.Bool
+		flag, ok := one.Obj.Get("deny-biased")
+		if !ok || !flag.IsBool() {
+			wrong = append(wrong, "case "+strconv.Itoa(index)+": deny-biased missing")
+			continue
 		}
+		want := flag.Bool
 		if got.Decision != want {
 			wrong = append(wrong, "case "+strconv.Itoa(index)+": allowed "+strconv.FormatBool(got.Decision))
 		}
