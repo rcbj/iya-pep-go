@@ -21,34 +21,40 @@ const (
 	DefaultTimeoutMS int64 = 10_000
 	// MaxPermitCacheMS is the longest a central Permit may be cached.
 	MaxPermitCacheMS int64 = 60_000
+	// DefaultPermitCacheMaxEntries is how many Permits the central cache
+	// holds before it evicts the least recently used.
+	DefaultPermitCacheMaxEntries int64 = 10_000
+	// MaxPermitCacheMaxEntries is the largest permitCacheMaxEntries.
+	MaxPermitCacheMaxEntries int64 = 1_000_000
 )
 
 var knownConfigKeys = map[string]bool{
 	"name": true, "mode": true, "assertionKey": true, "clientId": true,
 	"pdpUrl": true, "application": true, "pollIntervalMs": true,
 	"fallbackPollMs": true, "heartbeatIntervalMs": true, "decisionRecords": true,
-	"permitCacheMs": true, "signals": true, "supportedObligations": true,
+	"permitCacheMs": true, "permitCacheMaxEntries": true, "signals": true, "supportedObligations": true,
 	"tlsCa": true, "timeoutMs": true,
 }
 
 // PepConfig is the pep section of a library's configuration. JSON members
 // are camelCase.
 type PepConfig struct {
-	Name                 string
-	Mode                 Mode
-	AssertionKey         string
-	ClientID             string
-	PDPURL               string
-	Application          string
-	PollIntervalMS       int64
-	FallbackPollMS       int64
-	HeartbeatIntervalMS  int64
-	DecisionRecords      bool
-	PermitCacheMS        int64
-	Signals              bool
-	SupportedObligations []string
-	TLSCA                string
-	TimeoutMS            int64
+	Name                  string
+	Mode                  Mode
+	AssertionKey          string
+	ClientID              string
+	PDPURL                string
+	Application           string
+	PollIntervalMS        int64
+	FallbackPollMS        int64
+	HeartbeatIntervalMS   int64
+	DecisionRecords       bool
+	PermitCacheMS         int64
+	PermitCacheMaxEntries int64
+	Signals               bool
+	SupportedObligations  []string
+	TLSCA                 string
+	TimeoutMS             int64
 }
 
 // NewPepConfig builds a config with the package defaults. Mode local is the
@@ -58,20 +64,21 @@ func NewPepConfig(name string, mode Mode, assertionKey, pdpURL, application stri
 		mode = ModeLocal
 	}
 	return &PepConfig{
-		Name:                 name,
-		Mode:                 mode,
-		AssertionKey:         assertionKey,
-		ClientID:             DefaultClientID,
-		PDPURL:               pdpURL,
-		Application:          application,
-		PollIntervalMS:       DefaultPollIntervalMS,
-		FallbackPollMS:       DefaultFallbackPollMS,
-		HeartbeatIntervalMS:  DefaultHeartbeatIntervalMS,
-		DecisionRecords:      true,
-		PermitCacheMS:        0,
-		Signals:              false,
-		SupportedObligations: nil,
-		TimeoutMS:            DefaultTimeoutMS,
+		Name:                  name,
+		Mode:                  mode,
+		AssertionKey:          assertionKey,
+		ClientID:              DefaultClientID,
+		PDPURL:                pdpURL,
+		Application:           application,
+		PollIntervalMS:        DefaultPollIntervalMS,
+		FallbackPollMS:        DefaultFallbackPollMS,
+		HeartbeatIntervalMS:   DefaultHeartbeatIntervalMS,
+		DecisionRecords:       true,
+		PermitCacheMS:         0,
+		PermitCacheMaxEntries: DefaultPermitCacheMaxEntries,
+		Signals:               false,
+		SupportedObligations:  nil,
+		TimeoutMS:             DefaultTimeoutMS,
 	}
 }
 
@@ -131,6 +138,9 @@ func (*PepConfig) FromJSON(section *Object, defaultPDPURL, defaultApplication st
 	if cfg.PermitCacheMS, err = configNumber(section, "permitCacheMs", 0); err != nil {
 		return nil, err
 	}
+	if cfg.PermitCacheMaxEntries, err = configNumber(section, "permitCacheMaxEntries", DefaultPermitCacheMaxEntries); err != nil {
+		return nil, err
+	}
 	if cfg.Signals, err = configFlag(section, "signals", false); err != nil {
 		return nil, err
 	}
@@ -187,6 +197,9 @@ func (c *PepConfig) Validate() error {
 	}
 	if c.PermitCacheMS > MaxPermitCacheMS {
 		return NewPepException("config", "pep.permitCacheMs must be at most 60000")
+	}
+	if c.PermitCacheMaxEntries < 1 || c.PermitCacheMaxEntries > MaxPermitCacheMaxEntries {
+		return NewPepException("config", "pep.permitCacheMaxEntries must be 1 to 1000000")
 	}
 	if c.PermitCacheMS > 0 && c.Mode == ModeLocal {
 		return NewPepException("config", "pep.permitCacheMs is for central mode; a local PEP decides in process")

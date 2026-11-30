@@ -49,8 +49,14 @@ type Pep struct {
 	wakeStop bool
 	wakeTick bool
 
-	permitsMu sync.Mutex
-	permits   map[string]cachedPermit
+	// permits is central mode's bounded LRU of Permits. A Permit is kept
+	// only if the cache was not cleared while it was being decided.
+	permits *permitCache
+
+	// pullMu serialises pulls, so PullNow, an event's pull and the
+	// background pull never overlap and an older answer can never
+	// replace a newer one.
+	pullMu sync.Mutex
 
 	rootsMu        sync.Mutex
 	catalogueToken string
@@ -65,11 +71,6 @@ type Pep struct {
 	workerMu sync.Mutex
 	worker   *sync.WaitGroup
 	running  bool
-}
-
-type cachedPermit struct {
-	at       time.Time
-	decision Decision
 }
 
 type timing struct {
@@ -121,7 +122,8 @@ func Create(config *PepConfig) (*Pep, error) {
 	}
 	pep := &Pep{
 		config: config, credential: credential, records: NewRecords(RandomID()),
-		problems: map[string]string{}, permits: map[string]cachedPermit{},
+		problems:     map[string]string{},
+		permits:      newPermitCache(int(config.PermitCacheMaxEntries), time.Duration(config.PermitCacheMS)*time.Millisecond),
 		subjectRoots: map[string]bool{},
 	}
 	if config.Signals {
@@ -170,13 +172,16 @@ func (p *Pep) Start() error {
 }
 
 // Stop ends the background loop and ships the queued records once more.
+// It holds the lifecycle lock until the loop has ended: a Start that ran
+// between the stop signal and the loop seeing it cleared the signal, and
+// this Stop then waited for ever.
 func (p *Pep) Stop() {
 	p.workerMu.Lock()
+	defer p.workerMu.Unlock()
 	worker := p.worker
 	running := p.running
 	p.worker = nil
 	p.running = false
-	p.workerMu.Unlock()
 	if !running || worker == nil {
 		return
 	}
@@ -230,9 +235,7 @@ func (p *Pep) OnPolicyEvent(payload Node) bool {
 	p.timingMu.Lock()
 	p.timing.lastEvent = time.Now()
 	p.timingMu.Unlock()
-	p.permitsMu.Lock()
-	p.permits = map[string]cachedPermit{}
-	p.permitsMu.Unlock()
+	p.clearPermits()
 	p.wakeMu.Lock()
 	p.wakePull = true
 	p.wakeCond.Broadcast()
@@ -326,9 +329,7 @@ func (p *Pep) Status() Status {
 	status.SinceLastHeartbeat = since(p.timing.lastHeartbeat, now)
 	status.SinceLastEvent = since(p.timing.lastEvent, now)
 	p.timingMu.Unlock()
-	p.permitsMu.Lock()
-	status.PermitCacheEntries = len(p.permits)
-	p.permitsMu.Unlock()
+	status.PermitCacheEntries = p.permits.len()
 	total := p.counters.get(&p.counters.decisionMicrosTotal)
 	if decisions == 0 {
 		status.MeanDecisionMicros = 0
@@ -397,6 +398,9 @@ func (p *Pep) run() {
 		if pullDue {
 			nextPull = time.Now().Add(p.pollPeriod())
 			p.pull()
+		}
+		if p.config.PermitCacheMS > 0 {
+			p.permits.sweep(now)
 		}
 		if !now.Before(nextRecords) {
 			nextRecords = now.Add(recordsEvery)
@@ -510,10 +514,14 @@ func (p *Pep) serviceFailed() {
 		p.flagsMu.Lock()
 		p.serviceFailing = true
 		p.flagsMu.Unlock()
-		p.permitsMu.Lock()
-		p.permits = map[string]cachedPermit{}
-		p.permitsMu.Unlock()
+		p.clearPermits()
 	}
+}
+
+// clearPermits drops every cached Permit and starts a new generation, so
+// an evaluation already in flight cannot cache its answer afterwards.
+func (p *Pep) clearPermits() {
+	p.permits.clear()
 }
 
 func (p *Pep) heartbeat() bool {
@@ -565,6 +573,8 @@ func (p *Pep) heartbeat() bool {
 }
 
 func (p *Pep) pullResult() (bool, error) {
+	p.pullMu.Lock()
+	defer p.pullMu.Unlock()
 	if p.config.Mode == ModeLocal {
 		p.heldMu.Lock()
 		current := p.held
@@ -647,20 +657,12 @@ func (p *Pep) decideCentral(subject Subject, access Access) Decision {
 	p.flagsMu.Lock()
 	failing := p.serviceFailing
 	p.flagsMu.Unlock()
+	generation := p.permits.currentGeneration()
 	if cacheFor > 0 && !failing {
-		p.permitsMu.Lock()
-		cached, ok := p.permits[cacheKey]
-		if ok {
-			elapsed := time.Since(cached.at).Milliseconds()
-			if elapsed < cacheFor {
-				p.counters.inc(&p.counters.permitCacheHits)
-				copied := cached.decision.Copy()
-				p.permitsMu.Unlock()
-				return copied
-			}
-			delete(p.permits, cacheKey)
+		if cached, ok := p.permits.get(cacheKey, time.Now()); ok {
+			p.counters.inc(&p.counters.permitCacheHits)
+			return cached
 		}
-		p.permitsMu.Unlock()
 	}
 	rawURL := p.config.Base() + "/access/v1/evaluation"
 	answer, err := p.credential.Call(AudienceAccess, "POST", rawURL, "application/json", nil, JSONBody(ObjectNode(body)))
@@ -719,9 +721,7 @@ func (p *Pep) decideCentral(subject Subject, access Access) Decision {
 		p.flagsMu.Unlock()
 	}
 	if cacheFor > 0 && decision.IsPermit() {
-		p.permitsMu.Lock()
-		p.permits[cacheKey] = cachedPermit{at: time.Now(), decision: decision.Copy()}
-		p.permitsMu.Unlock()
+		p.permits.put(cacheKey, generation, decision, time.Now())
 	}
 	return decision
 }

@@ -80,10 +80,19 @@ The key is generated where the application runs and never leaves it. Only a cert
 | `heartbeatIntervalMs` | 30000 | 1000 to 86400000 | |
 | `decisionRecords` | true | | `local`: each decision is sent to the service's audit log. |
 | `permitCacheMs` | 0 | 0 to 60000 | `central` only; a `local` PEP with a cache is refused. |
+| `permitCacheMaxEntries` | 10000 | 1 to 1000000 | `central`: the most Permits the cache holds. It is a least-recently-used cache: a hit makes a Permit the most recent, and an insert over the cap evicts the least recent. Expired Permits are dropped when read, from the cold end on an insert, and by a sweep each second. |
 | `signals` | false | | The host hands over `pep-policies-changed` events. |
 | `supportedObligations` | `[]` | strings | Obligation types the application discharges. A Permit carrying any other is a Deny. |
 | `tlsCa` | | PEM certificates | Trust anchors for the service, added to the system roots. A block that is not a certificate refuses the configuration. |
 | `timeoutMs` | 10000 | 100 to 86400000 | Each back-channel request. |
+
+## Goroutine safety
+
+- **One `*Pep` is shared by every request goroutine.** `Decide`, `OnPolicyEvent`, `SetEventStream`, `PullNow`, `Status`, `KeyThumbprint` and `ReloadKey` may be called from any number of goroutines at once, and `Start`, `Stop` and `Close` may race them and each other.
+- **A Permit never outlives a policy change.** `OnPolicyEvent` and a failed evaluation or heartbeat clear the Permit cache and start a new generation; a central evaluation that was already in flight answers its caller but is not cached.
+- **Pulls are serialised.** `PullNow`, the pull an event asks for and the background pull run one at a time, each from the set the last one installed, so an older answer never replaces a newer one.
+- **The configuration is read-only once `Create` has it.** Change a `PepConfig` before `Create`, never after; `Config()` returns the same object, for reading.
+- **A `Decision`, `Subject` or `Access` belongs to one goroutine.** The PEP copies what it caches, so a caller may keep or change what it was given.
 
 ## Tests
 
@@ -95,6 +104,7 @@ docker build --target test .
 - **The AuthZEN mapping:** held to the table the service and the container PEP are held to (`src/test/resources/authzen/`).
 - **Both modes and the control plane:** run against a stub PDP (`central_test.go`, `local_test.go`).
 - **The trust anchors:** `tls_test.go` reads `testdata/`.
+- **Concurrency:** `concurrency_test.go` (`TestConcurrency…`): parallel decides for different subjects in both modes, a policy event and a service failure during a central evaluation, concurrent pulls, the cache bound, and `Start`/`Stop` under load. The image runs the whole suite under `go test -race`, with and without `-tags iyapep`.
 
 The image is `golang:1.27-bookworm`. The OASIS corpus under `src/test/resources/corpus/oasis/` is Apache-2.0; see `src/test/resources/corpus/PROVENANCE.md`.
 
