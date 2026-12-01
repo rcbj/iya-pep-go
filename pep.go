@@ -93,6 +93,8 @@ type counters struct {
 	pulls               int64
 	pullsChanged        int64
 	pullFailures        int64
+	pullsRefused        int64
+	pullsDeferred       int64
 	heartbeats          int64
 	heartbeatFailures   int64
 	registrations       int64
@@ -254,8 +256,13 @@ func (p *Pep) SetEventStream(state *EventStream) {
 	p.streamMu.Unlock()
 }
 
-// PullNow pulls at once and reports a failure.
-func (p *Pep) PullNow() error { return p.pullCounted() }
+// PullNow pulls at once and reports a failure. A 503
+// temporarily_unavailable (the service is numbering a change) keeps the set
+// held and is not an error.
+func (p *Pep) PullNow() error {
+	_, err := p.pullCounted()
+	return err
+}
 
 // Status is what the PEP is doing. It holds no secret.
 func (p *Pep) Status() Status {
@@ -268,11 +275,16 @@ func (p *Pep) Status() Status {
 	holds := current != nil
 	policyCount := 0
 	syncToken := ""
+	var policyRevision *int64
 	var catalogue string
 	var catalogueProperties int
 	if current != nil {
 		policyCount = current.Policies.Len()
 		syncToken = current.PolicyToken
+		if current.Revision != nil {
+			revision := *current.Revision
+			policyRevision = &revision
+		}
 		catalogue = current.CatalogueToken
 		roots := map[string]bool{}
 		if current.Catalogue != nil {
@@ -294,13 +306,16 @@ func (p *Pep) Status() Status {
 	status := Status{
 		Name: p.config.Name, Mode: p.config.Mode, Application: p.config.Application,
 		Running: running, HoldsPolicy: holds, PolicyCount: policyCount, SyncToken: syncToken,
-		Decisions: decisions, Allowed: p.counters.get(&p.counters.allowed),
+		PolicyRevision: policyRevision,
+		Decisions:      decisions, Allowed: p.counters.get(&p.counters.allowed),
 		Refused: p.counters.get(&p.counters.refused), Unavailable: p.counters.get(&p.counters.unavailable),
 		Undischargeable: p.counters.get(&p.counters.undischargeable), RecordsQueued: p.records.Queued(),
 		KeyThumbprint: p.credential.Thumbprint(), PDPURL: p.config.Base(), ProtocolVersion: ProtocolVersion,
 		CatalogueToken: catalogue, CatalogueSubjectProperties: catalogueProperties,
 		Pulls: p.counters.get(&p.counters.pulls), PullsChanged: p.counters.get(&p.counters.pullsChanged),
-		PullFailures: p.counters.get(&p.counters.pullFailures), Heartbeats: p.counters.get(&p.counters.heartbeats),
+		PullFailures:  p.counters.get(&p.counters.pullFailures),
+		PullsRefused:  p.counters.get(&p.counters.pullsRefused),
+		PullsDeferred: p.counters.get(&p.counters.pullsDeferred), Heartbeats: p.counters.get(&p.counters.heartbeats),
 		HeartbeatFailures: p.counters.get(&p.counters.heartbeatFailures),
 		Registrations:     p.counters.get(&p.counters.registrations),
 		EventsReceived:    p.counters.get(&p.counters.eventsReceived),
@@ -396,8 +411,19 @@ func (p *Pep) run() {
 			}
 		}
 		if pullDue {
-			nextPull = time.Now().Add(p.pollPeriod())
-			p.pull()
+			period := p.pollPeriod()
+			nextPull = time.Now().Add(period)
+			// The service is numbering a change: ask again after its
+			// Retry-After when that is sooner than the next scheduled pull,
+			// and never sooner than a tick.
+			if after := p.pull(); after > 0 {
+				if after < tickEvery {
+					after = tickEvery
+				}
+				if after < period {
+					nextPull = time.Now().Add(after)
+				}
+			}
 		}
 		if p.config.PermitCacheMS > 0 {
 			p.permits.sweep(now)
@@ -527,12 +553,25 @@ func (p *Pep) clearPermits() {
 func (p *Pep) heartbeat() bool {
 	rawURL := p.config.Base() + "/xacml/pep/heartbeat"
 	body := p.identityBody()
-	p.heldMu.Lock()
-	if p.held != nil {
-		body.Set("syncToken", StringNode(p.held.PolicyToken))
-		body.Set("policyCount", IntNode(int64(p.held.Policies.Len())))
+	if p.config.Mode == ModeLocal {
+		p.heldMu.Lock()
+		held := p.held
+		p.heldMu.Unlock()
+		revision := NullNode()
+		if held != nil {
+			body.Set("syncToken", StringNode(held.PolicyToken))
+			body.Set("policyCount", IntNode(int64(held.Policies.Len())))
+			if held.Revision != nil {
+				revision = IntNode(*held.Revision)
+			}
+		}
+		// The revision held, on every heartbeat: with it the service counts
+		// the PEP current only while it holds the current revision as well
+		// as the current token. Null (nothing held, or a service that sends
+		// no revisions) clears it, so the PEP is current by its token alone,
+		// as before revisions.
+		body.Set("policyRevision", revision)
 	}
-	p.heldMu.Unlock()
 	body.Set("decisions", IntNode(p.counters.get(&p.counters.decisions)))
 	body.Set("allowed", IntNode(p.counters.get(&p.counters.allowed)))
 	body.Set("refused", IntNode(p.counters.get(&p.counters.refused)+p.counters.get(&p.counters.unavailable)))
@@ -572,7 +611,21 @@ func (p *Pep) heartbeat() bool {
 	return false
 }
 
-func (p *Pep) pullResult() (bool, error) {
+// pullDone is what one pull did, for the worker and the counters.
+type pullDone struct {
+	changed  bool
+	deferred bool
+	after    time.Duration
+}
+
+// pullResult is local mode's policies and catalogue, or central mode's
+// catalogue alone.
+//
+// The revision check and the install are one step: pullMu is held from
+// reading what is held, through the pull and its check against that
+// (PullSet), to the install, so of two pulls finishing in either order (a
+// poll and an event's pull) the PEP ends on the newer set.
+func (p *Pep) pullResult() (pullDone, error) {
 	p.pullMu.Lock()
 	defer p.pullMu.Unlock()
 	if p.config.Mode == ModeLocal {
@@ -581,21 +634,36 @@ func (p *Pep) pullResult() (bool, error) {
 		p.heldMu.Unlock()
 		fresh, err := PullSet(p.credential, p.config.Base(), p.config.Name, current)
 		if err != nil {
-			return false, err
+			return pullDone{}, err
+		}
+		if fresh.Deferred {
+			return pullDone{deferred: true, after: fresh.RetryAfter}, nil
+		}
+		if fresh.Refused != nil {
+			p.counters.inc(&p.counters.pullsRefused)
+			// An older set is a node a moment behind: expected, and not a
+			// problem to report. An older document is reported until a set
+			// is installed.
+			if fresh.Refused.Kind != RefusedOlder {
+				p.note("revision", fresh.Refused.Message)
+			}
 		}
 		if fresh.Held != nil {
 			p.heldMu.Lock()
 			p.held = fresh.Held
 			p.heldMu.Unlock()
 		}
-		return fresh.Changed, nil
+		if fresh.Changed && fresh.Refused == nil {
+			p.note("revision", "")
+		}
+		return pullDone{changed: fresh.Changed}, nil
 	}
 	p.rootsMu.Lock()
 	token := p.catalogueToken
 	p.rootsMu.Unlock()
 	fresh, err := PullSubjectRoots(p.credential, p.config.Base(), token)
 	if err != nil {
-		return false, err
+		return pullDone{}, err
 	}
 	if fresh != nil {
 		p.rootsMu.Lock()
@@ -603,33 +671,45 @@ func (p *Pep) pullResult() (bool, error) {
 		p.subjectRoots = fresh.Roots
 		p.rootsMu.Unlock()
 	}
-	return fresh != nil, nil
+	return pullDone{changed: fresh != nil}, nil
 }
 
-func (p *Pep) pullCounted() error {
-	changed, err := p.pullResult()
+func (p *Pep) pullCounted() (pullDone, error) {
+	done, err := p.pullResult()
 	if err != nil {
 		p.counters.inc(&p.counters.pullFailures)
-		return err
+		return done, err
+	}
+	if done.deferred {
+		p.counters.inc(&p.counters.pullsDeferred)
+		return done, nil
 	}
 	now := time.Now()
 	p.counters.inc(&p.counters.pulls)
 	p.timingMu.Lock()
 	p.timing.lastPull = now
-	if changed {
+	if done.changed {
 		p.counters.inc(&p.counters.pullsChanged)
 		p.timing.lastChange = now
 	}
 	p.timingMu.Unlock()
-	return nil
+	return done, nil
 }
 
-func (p *Pep) pull() {
-	if err := p.pullCounted(); err != nil {
+// pull is one pull, its problem noted. It returns the service's
+// Retry-After when the pull was deferred (503 temporarily_unavailable),
+// which is not a problem: the held set is kept.
+func (p *Pep) pull() time.Duration {
+	done, err := p.pullCounted()
+	if err != nil {
 		p.note("pull", "the pull: "+err.Error())
-		return
+		return 0
+	}
+	if done.deferred {
+		return done.after
 	}
 	p.note("pull", "")
+	return 0
 }
 
 func (p *Pep) shipRecords() {

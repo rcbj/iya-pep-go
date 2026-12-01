@@ -33,6 +33,11 @@ type Answer struct {
 	DPoPNonce       string
 	WWWAuthenticate string
 	ETag            string
+	// PolicyRevision is the policy pull's Policy-Revision header
+	// (iya-sts#2352), or empty.
+	PolicyRevision string
+	// RetryAfter is the Retry-After header, or empty.
+	RetryAfter string
 }
 
 // JSON parses the body. Invalid JSON is an absent node and false.
@@ -165,6 +170,8 @@ func (c *HTTPClient) Send(method, rawURL string, headers []Field, body *Body) (A
 		Body:            string(raw),
 		DPoPNonce:       resp.Header.Get("Dpop-Nonce"),
 		ETag:            resp.Header.Get("Etag"),
+		PolicyRevision:  resp.Header.Get("Policy-Revision"),
+		RetryAfter:      resp.Header.Get("Retry-After"),
 		WWWAuthenticate: strings.Join(resp.Header.Values("Www-Authenticate"), ", "),
 	}
 	return answer, nil

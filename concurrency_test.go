@@ -293,6 +293,55 @@ func TestConcurrencyManyPullsEndOnTheNewestSet(t *testing.T) {
 	}
 }
 
+// Two pulls started together (a poll and an event's pull), answered
+// revisions N and N-1 in either order, always end on N: the revision check
+// and the install are one step.
+func TestConcurrencyPullsAnsweredRevisionsNAndNMinus1EndOnN(t *testing.T) {
+	s := localStub(t)
+	s.update(func(sc *script) {
+		sc.policies = []any{revisionedOrders(true, 1)}
+		sc.policyToken = "r1"
+		sc.policyRevision = 1
+	})
+	p := mustCreate(t, localConfig(t, s.base, "conc-revisions"))
+	keep(t, p, s)
+	if err := p.PullNow(); err != nil {
+		t.Fatal(err)
+	}
+	set := func(n int64) scripted {
+		// n odd denies read, n-1 permits it.
+		return revisionedSet("r"+itoa(n), n, revisionedOrders(n%2 == 0, n))
+	}
+	for round := int64(1); round <= 40; round++ {
+		n := 2*round + 1
+		s.update(func(sc *script) {
+			// Whichever pull reaches the stub first is answered first: the
+			// newer set first on even rounds, the older first on odd.
+			if round%2 == 0 {
+				sc.policyAnswers = append(sc.policyAnswers, set(n), set(n-1))
+			} else {
+				sc.policyAnswers = append(sc.policyAnswers, set(n-1), set(n))
+			}
+		})
+		var failures atomic.Int32
+		release(2, func(int) {
+			if err := p.PullNow(); err != nil {
+				failures.Add(1)
+			}
+		})
+		if failures.Load() != 0 {
+			t.Fatalf("round %d: a pull failed", round)
+		}
+		status := p.Status()
+		if want := "r" + itoa(n); status.SyncToken != want || status.PolicyRevision == nil || *status.PolicyRevision != n {
+			t.Fatalf("round %d: held %q, want %q: the older set was installed last", round, status.SyncToken, want)
+		}
+		if p.Decide(alice(""), read42()).IsPermit() {
+			t.Fatalf("round %d: the decision used the older set", round)
+		}
+	}
+}
+
 // The cap is held under concurrent inserts and hits from many goroutines.
 func TestConcurrencyPermitCacheHoldsItsCapUnderConcurrentInserts(t *testing.T) {
 	s := newStub(t)

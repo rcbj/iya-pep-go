@@ -5,6 +5,7 @@ package pep
 
 import (
 	"encoding/xml"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,12 +27,132 @@ type Held struct {
 	PolicyToken        string
 	CatalogueToken     string
 	SubjectDesignators []engine.Designator
+	// Revision is the repository revision of the set held (iya-sts#2352):
+	// the one it was installed at, or a higher one a 304 named since. Nil
+	// from a service that sends no revisions, which is then followed by its
+	// token alone, as before.
+	Revision *int64
+	// Documents is each held policy's revision, by its name in the
+	// repository.
+	Documents map[string]int64
 }
 
-// PullResult is one pull. Held is nil when nothing changed.
+// PullResult is one pull. Held is nil when nothing is to be installed.
 type PullResult struct {
+	// Changed is true when a new set or catalogue is in Held.
 	Changed bool
-	Held    *Held
+	// Raised is true when nothing new was sent but a 304 named a higher
+	// revision, which Held (the same set) carries.
+	Raised bool
+	Held   *Held
+	// Deferred is a 503 temporarily_unavailable: the service is still
+	// numbering a change. The held set is kept; RetryAfter is when the
+	// service asked to be asked again, zero when it did not say.
+	Deferred   bool
+	RetryAfter time.Duration
+	// Refused is the policy set the service answered and the PEP did not
+	// install, if any. The held set is kept.
+	Refused *PolicySetRefusal
+}
+
+// PolicySetRefusalKind says why a policy set was not installed.
+type PolicySetRefusalKind int
+
+const (
+	// RefusedOlder is a set whose revision is lower than the one held: a
+	// node a moment behind answered. Expected, and not an error.
+	RefusedOlder PolicySetRefusalKind = iota + 1
+	// RefusedOlderDocument is a set one of whose documents is older than
+	// the copy held.
+	RefusedOlderDocument
+)
+
+// PolicySetRefusal is why a policy set was not installed.
+type PolicySetRefusal struct {
+	Kind    PolicySetRefusalKind
+	Message string
+}
+
+// AdmitPolicySet says whether a set at revision (nil: none sent), with
+// these document revisions, may replace held. Only a strictly lower
+// revision is refused: the service changes the token without raising the
+// revision for a change that decides nothing (a description, an orphan
+// mark), so a set at the revision held under a new token is installed and
+// its token adopted. A service that sends no revision, or a set held
+// without one, is followed by its token alone.
+func AdmitPolicySet(held *Held, revision *int64, documents map[string]int64) *PolicySetRefusal {
+	if held == nil || revision == nil || held.Revision == nil {
+		return nil
+	}
+	current, offered := *held.Revision, *revision
+	if offered < current {
+		return &PolicySetRefusal{Kind: RefusedOlder, Message: "a policy set at revision " + itoa(offered) +
+			" was not installed over revision " + itoa(current)}
+	}
+	names := make([]string, 0, len(documents))
+	for name := range documents {
+		names = append(names, name)
+	}
+	sortStrings(names)
+	for _, name := range names {
+		kept, found := held.Documents[name]
+		if found && documents[name] < kept {
+			return &PolicySetRefusal{Kind: RefusedOlderDocument, Message: "a policy set was not installed: its policy " + name +
+				" is at revision " + itoa(documents[name]) + ", older than the " + itoa(kept) + " held"}
+		}
+	}
+	return nil
+}
+
+func revisionOf(node Node) *int64 {
+	value, ok := node.AsInt()
+	if !ok || value < 0 {
+		return nil
+	}
+	return &value
+}
+
+func headerRevision(text string) *int64 {
+	value, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+	if err != nil || value < 0 {
+		return nil
+	}
+	return &value
+}
+
+// retryAfter reads Retry-After in seconds. An HTTP date, or nothing, is no
+// hint: the PEP pulls again at its next scheduled pull.
+func retryAfter(text string) time.Duration {
+	seconds, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+	if err != nil || seconds <= 0 || seconds > 86400 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// documentRevisions is each row's revision, by its name in the repository
+// (the policy id when a row has no name). A row not yet numbered is left
+// out.
+func documentRevisions(json Node) map[string]int64 {
+	out := map[string]int64{}
+	listed, ok := json.Obj.Get("policies")
+	if !ok || !listed.IsArray() {
+		return out
+	}
+	for _, row := range listed.Arr {
+		name := nodeText(row, "name")
+		if name == "" {
+			name = nodeText(row, "policyId")
+		}
+		if name == "" || !row.IsObject() {
+			continue
+		}
+		value, _ := row.Obj.Get("revision")
+		if revision := revisionOf(value); revision != nil {
+			out[name] = *revision
+		}
+	}
+	return out
 }
 
 // PipAnswers is a PIP response, keyed without the issuer.
@@ -54,6 +175,11 @@ func (p *PipAnswers) Resolve(designator engine.Designator) []engine.AttributeVal
 }
 
 // PullSet pulls the bound application's policies and the catalogue.
+//
+// The revision check is made here against held, so the caller must hold
+// what it passes until it has installed what comes back: Pep's pull lock is
+// held across the whole pull and the install, so a pull finishing later can
+// never install a set older than the one an earlier pull did.
 func PullSet(credential *Credential, base, name string, held *Held) (*PullResult, error) {
 	policiesURL := base + "/xacml/pep/policies?scope=bound-application&pep=" + quotePath(name)
 	catalogueURL := base + "/xacml/pep/authzen-catalogue"
@@ -69,10 +195,22 @@ func PullSet(credential *Credential, base, name string, held *Held) (*PullResult
 	}
 	var policyRows []engine.PolicyDocument
 	var freshPolicyToken string
+	var freshRevision *int64
+	var freshDocuments map[string]int64
+	var refused *PolicySetRefusal
+	// raised is a 304 naming a higher revision than the one held: the same
+	// set, now known to be current at that revision. Never lowered.
+	var raised *int64
+	told := headerRevision(policiesAnswer.PolicyRevision)
 	havePolicies := false
 	switch {
 	case policiesAnswer.Status == 304 && held != nil:
 		havePolicies = false
+		if told != nil && (held.Revision == nil || *told > *held.Revision) {
+			raised = told
+		}
+	case policiesAnswer.Status == 503 && answerError(policiesAnswer) == "temporarily_unavailable":
+		return &PullResult{Deferred: true, RetryAfter: retryAfter(policiesAnswer.RetryAfter)}, nil
 	case policiesAnswer.Status == 200:
 		json, ok := policiesAnswer.JSON()
 		if !ok || !json.IsObject() {
@@ -83,6 +221,15 @@ func PullSet(credential *Credential, base, name string, held *Held) (*PullResult
 			freshPolicyToken = sync.Str
 		} else {
 			freshPolicyToken = unquoteETag(policiesAnswer.ETag)
+		}
+		revisionNode, _ := json.Obj.Get("revision")
+		freshRevision = revisionOf(revisionNode)
+		if freshRevision == nil {
+			freshRevision = told
+		}
+		freshDocuments = documentRevisions(json)
+		if refused = AdmitPolicySet(held, freshRevision, freshDocuments); refused != nil {
+			break
 		}
 		policyRows, err = policyDocuments(json)
 		if err != nil {
@@ -121,18 +268,32 @@ func PullSet(credential *Credential, base, name string, held *Held) (*PullResult
 		return nil, pullRefusal("the catalogue pull", catalogueAnswer)
 	}
 	if !havePolicies && catalogue == nil {
-		return &PullResult{Changed: false}, nil
+		if raised != nil {
+			kept := *held
+			kept.Revision = raised
+			return &PullResult{Raised: true, Held: &kept, Refused: refused}, nil
+		}
+		return &PullResult{Changed: false, Refused: refused}, nil
 	}
 	var compiled *engine.Policies
 	keptPolicy := freshPolicyToken
+	keptRevision := freshRevision
+	keptDocuments := freshDocuments
 	if havePolicies {
 		compiled, err = engine.Compile(policyRows)
 		if err != nil {
 			return nil, NewPepException("policy", "the pulled set does not compile: "+err.Error())
 		}
 	} else {
+		// Only the catalogue changed: the compiled set is kept as it is, at
+		// its revision or the higher one a 304 named.
 		compiled = held.Policies
 		keptPolicy = held.PolicyToken
+		keptRevision = held.Revision
+		if raised != nil {
+			keptRevision = raised
+		}
+		keptDocuments = held.Documents
 	}
 	keptCatalogue := catalogue
 	keptCatalogueToken := freshCatalogueToken
@@ -140,9 +301,10 @@ func PullSet(credential *Credential, base, name string, held *Held) (*PullResult
 		keptCatalogue = held.Catalogue
 		keptCatalogueToken = held.CatalogueToken
 	}
-	return &PullResult{Changed: true, Held: &Held{
+	return &PullResult{Changed: true, Refused: refused, Held: &Held{
 		Policies: compiled, Catalogue: keptCatalogue, PolicyToken: keptPolicy,
 		CatalogueToken: keptCatalogueToken, SubjectDesignators: compiled.Designators(engine.AccessSubject),
+		Revision: keptRevision, Documents: keptDocuments,
 	}}, nil
 }
 
@@ -347,6 +509,14 @@ func pullRefusal(what string, answer Answer) *PepException {
 		}
 	}
 	return NewPepException("refused", strings.TrimRight(what+" answered "+itoa(int64(answer.Status))+" "+errorCode+" "+description, " "))
+}
+
+func answerError(answer Answer) string {
+	json, ok := answer.JSON()
+	if !ok || !json.IsObject() {
+		return ""
+	}
+	return TextField(json, "error")
 }
 
 func etagHeader(token string) []Field {
