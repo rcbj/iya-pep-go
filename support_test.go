@@ -107,15 +107,22 @@ type scripted struct {
 }
 
 type script struct {
-	tokenNonceFirst    bool
-	tokenRefused       bool
-	evaluations        []scripted
-	evaluationStatus   int
-	evaluationBody     any
-	heartbeatStatus    int
-	heartbeatCurrent   bool
-	policies           []any
-	policyToken        string
+	tokenNonceFirst  bool
+	tokenRefused     bool
+	evaluations      []scripted
+	evaluationStatus int
+	evaluationBody   any
+	heartbeatStatus  int
+	heartbeatCurrent bool
+	policies         []any
+	policyToken      string
+	// policyRevision is the repository revision (iya-sts#2352): the body's
+	// revision and the Policy-Revision header, on the 200 and the 304. Zero
+	// is a service from before revisions, which sends neither.
+	policyRevision int64
+	// policyAnswers are answers for the policy pull, taken in order whatever
+	// the request sent; when empty, the set above.
+	policyAnswers      []scripted
 	catalogueRows      []any
 	catalogueToken     string
 	obligationsProfile bool
@@ -261,18 +268,37 @@ func (s *stub) answer(seen seenReq) (int, []byte, map[string]string) {
 			"action":       "",
 		})
 	case seen.method == http.MethodGet && path == "/xacml/pep/policies":
-		etag := `"` + s.script.policyToken + `"`
-		if etag == seen.headerGet("If-None-Match") {
-			return 304, nil, map[string]string{"ETag": etag}
+		if len(s.script.policyAnswers) > 0 {
+			item := s.script.policyAnswers[0]
+			s.script.policyAnswers = s.script.policyAnswers[1:]
+			code, payload, base := jsonReply(item.status, item.body)
+			for key, val := range item.headers {
+				base[key] = val
+			}
+			return code, payload, base
 		}
-		status, body, headers := jsonReply(200, map[string]any{
+		etag := `"` + s.script.policyToken + `"`
+		extra := map[string]string{"ETag": etag}
+		if s.script.policyRevision > 0 {
+			extra["Policy-Revision"] = itoa(s.script.policyRevision)
+		}
+		if etag == seen.headerGet("If-None-Match") {
+			return 304, nil, extra
+		}
+		answer := map[string]any{
 			"syncToken": s.script.policyToken,
 			"root":      "root",
 			"policies":  append([]any{}, s.script.policies...),
 			"withheld":  []any{},
 			"note":      "",
-		})
-		headers["ETag"] = etag
+		}
+		if s.script.policyRevision > 0 {
+			answer["revision"] = s.script.policyRevision
+		}
+		status, body, headers := jsonReply(200, answer)
+		for key, val := range extra {
+			headers[key] = val
+		}
 		return status, body, headers
 	case seen.method == http.MethodGet && path == "/xacml/pep/authzen-catalogue":
 		etag := `"` + s.script.catalogueToken + `"`

@@ -12,6 +12,19 @@ The [iya-sts](https://github.com/rcbj/iya-sts) remote Policy Enforcement Point, 
 - **`local`** (the default) evaluates the bound application's XACML policies in process. It pulls `GET /xacml/pep/policies?scope=bound-application` and the realm's AuthZEN catalogue, and refreshes them on a `pep-policies-changed` Shared Signals event, at `fallbackPollMs` (5 minutes) while a stream is requested, or at `pollIntervalMs` (15 seconds) when the host has no signal stream.
 - **`central`** asks iya-sts for every decision (`POST /access/v1/evaluation`). `permitCacheMs` may cache a Permit for at most 60 seconds. A failed evaluation or heartbeat drops every cached Permit until an evaluation succeeds.
 
+### Policy revisions (`local`)
+
+The service numbers every change to a realm's policies with a **revision**, one higher than any before it (iya-sts#2352), and `GET /xacml/pep/policies` carries it: a top-level `revision`, a `revision` on each policy row, and a `Policy-Revision` header on the `200` and the `304`. Two pulls answered by two nodes a moment apart can arrive in either order, and the revision is how the PEP tells the newer answer from the older one.
+
+- **An older set is never installed.** A set whose `revision` is lower than the one held is discarded and the held set kept. That is expected, not an error, and is counted in `Status().PullsRefused`. Only a strictly lower revision is refused: a set at the revision held under a new token is installed and its token adopted, because the service changes the token without raising the revision for a change that decides nothing (a description, an orphan mark).
+- **A document never goes backwards.** The PEP keeps each held policy's revision, and refuses a set that sends one of them at an older revision; that refusal is reported on `Status().LastError` until a set is installed.
+- **A `304` raises the revision held** when its `Policy-Revision` is higher (a change outside the application's policies), and never lowers it.
+- **`503 temporarily_unavailable` keeps the held set.** The service is still numbering a change; the PEP pulls again after `Retry-After` or at its next scheduled pull, whichever is sooner (never sooner than a second). `PullNow` returns no error for it, and it is counted in `Status().PullsDeferred`, not as a failure.
+- **The heartbeat reports `policyRevision`**: the revision held, or `null` while none is. The service then counts the PEP current only while it holds the current token and the current revision.
+- **`Status().PolicyRevision`** is the revision held (a `*int64`), beside `Status().SyncToken`. Nil while nothing is held, and from a service that sends no revisions.
+- **A service from before revisions** sends none, and the PEP follows its sync token alone, exactly as before. A set without a revision is installed by its token and clears the revision held.
+- **`central` mode** pulls no policies, so none of this applies to it, and its heartbeat sends no `policyRevision`.
+
 Both modes take the same AuthZEN-shaped request. Only a Permit is HTTP 200. Deny, Unavailable, a missing policy, an unreachable PDP, a bad answer, an engine fault, and a panic while deciding are HTTP 403.
 
 ## Use
@@ -90,7 +103,7 @@ The key is generated where the application runs and never leaves it. Only a cert
 
 - **One `*Pep` is shared by every request goroutine.** `Decide`, `OnPolicyEvent`, `SetEventStream`, `PullNow`, `Status`, `KeyThumbprint` and `ReloadKey` may be called from any number of goroutines at once, and `Start`, `Stop` and `Close` may race them and each other.
 - **A Permit never outlives a policy change.** `OnPolicyEvent` and a failed evaluation or heartbeat clear the Permit cache and start a new generation; a central evaluation that was already in flight answers its caller but is not cached.
-- **Pulls are serialised.** `PullNow`, the pull an event asks for and the background pull run one at a time, each from the set the last one installed, so an older answer never replaces a newer one.
+- **Pulls are serialised.** `PullNow`, the pull an event asks for and the background pull run one at a time, each from the set the last one installed, and each one's revision check and install are one step under the same lock, so of two pulls finishing in either order the PEP ends on the newer revision.
 - **The configuration is read-only once `Create` has it.** Change a `PepConfig` before `Create`, never after; `Config()` returns the same object, for reading.
 - **A `Decision`, `Subject` or `Access` belongs to one goroutine.** The PEP copies what it caches, so a caller may keep or change what it was given.
 
@@ -103,8 +116,9 @@ docker build --target test .
 - **The engine:** it must match the reference engine on every case of the pinned corpus (`src/test/resources/corpus/`, iya-sts's `xacml/pep-corpus` version 1).
 - **The AuthZEN mapping:** held to the table the service and the container PEP are held to (`src/test/resources/authzen/`).
 - **Both modes and the control plane:** run against a stub PDP (`central_test.go`, `local_test.go`).
+- **Policy revisions:** `revisions_test.go`, against the same stub.
 - **The trust anchors:** `tls_test.go` reads `testdata/`.
-- **Concurrency:** `concurrency_test.go` (`TestConcurrency…`): parallel decides for different subjects in both modes, a policy event and a service failure during a central evaluation, concurrent pulls, the cache bound, and `Start`/`Stop` under load. The image runs the whole suite under `go test -race`, with and without `-tags iyapep`.
+- **Concurrency:** `concurrency_test.go` (`TestConcurrency…`): parallel decides for different subjects in both modes, a policy event and a service failure during a central evaluation, concurrent pulls (and pulls answered revisions N and N-1 in either order), the cache bound, and `Start`/`Stop` under load. The image runs the whole suite under `go test -race`, with and without `-tags iyapep`.
 
 The image is `golang:1.27-bookworm`. The OASIS corpus under `src/test/resources/corpus/oasis/` is Apache-2.0; see `src/test/resources/corpus/PROVENANCE.md`.
 
