@@ -53,6 +53,70 @@ type PullResult struct {
 	// Refused is the policy set the service answered and the PEP did not
 	// install, if any. The held set is kept.
 	Refused *PolicySetRefusal
+	// Agreeing is how many answers in a row, this one included, have named
+	// the same lower revision under the same token: 1 when refusing starts
+	// for that revision and token. Zero when nothing was refused.
+	Agreeing int
+	// Adopted is a lower revision taken as the new floor: a full pull, or
+	// RegressionAgreements answers in a row that agreed on it (the
+	// service's revision went down: a restore, a memory store restarted).
+	// Held carries it, its documents' revisions replaced.
+	Adopted bool
+	// Lowered is a 304 whose lower Policy-Revision was adopted after
+	// RegressionAgreements agreeing answers. Held is the same set at that
+	// revision.
+	Lowered bool
+}
+
+// RegressionAgreements is how many answers in a row must name the same
+// LOWER revision under the same token before the PEP believes the service's
+// revision really went down and adopts it. The service's revision goes down
+// legitimately when its database is restored from a backup (the counter
+// rolls back with the policies) or a memory store restarts (numbering
+// starts again near 1); refusing it forever would enforce the pre-restore
+// policies, and report "not current", until the process restarted. An
+// out-of-order race (two pulls answered by two nodes a moment apart) yields
+// at most one stale answer before a newer one resets the count, so three
+// that agree are the service, not a race. Pulls are serialised, so each of
+// the three is a separate request made after the one before was answered.
+const RegressionAgreements = 3
+
+// regressionStreak counts the answers in a row that named the same lower
+// revision under the same token. Pep keeps one, guarded by its pull lock.
+type regressionStreak struct {
+	revision *int64
+	token    string
+	count    int
+}
+
+// observe counts one answer naming revision under token, and returns the
+// count: 1 when it starts a new streak.
+func (r *regressionStreak) observe(revision *int64, token string) int {
+	if r.count > 0 && r.token == token && sameRevision(r.revision, revision) {
+		r.count++
+		return r.count
+	}
+	r.revision, r.token, r.count = copyRevision(revision), token, 1
+	return 1
+}
+
+func (r *regressionStreak) reset() {
+	r.revision, r.token, r.count = nil, "", 0
+}
+
+func sameRevision(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func copyRevision(revision *int64) *int64 {
+	if revision == nil {
+		return nil
+	}
+	value := *revision
+	return &value
 }
 
 // PolicySetRefusalKind says why a policy set was not installed.
@@ -78,16 +142,16 @@ type PolicySetRefusal struct {
 // revision is refused: the service changes the token without raising the
 // revision for a change that decides nothing (a description, an orphan
 // mark), so a set at the revision held under a new token is installed and
-// its token adopted. A service that sends no revision, or a set held
-// without one, is followed by its token alone.
+// its token adopted. A service that sends no top-level revision, or a set
+// held without one, is followed by its token, but a document the answer
+// numbers is still checked against the copy held.
 func AdmitPolicySet(held *Held, revision *int64, documents map[string]int64) *PolicySetRefusal {
-	if held == nil || revision == nil || held.Revision == nil {
+	if held == nil {
 		return nil
 	}
-	current, offered := *held.Revision, *revision
-	if offered < current {
-		return &PolicySetRefusal{Kind: RefusedOlder, Message: "a policy set at revision " + itoa(offered) +
-			" was not installed over revision " + itoa(current)}
+	if revision != nil && held.Revision != nil && *revision < *held.Revision {
+		return &PolicySetRefusal{Kind: RefusedOlder, Message: "a policy set at revision " + itoa(*revision) +
+			" was not installed over revision " + itoa(*held.Revision)}
 	}
 	names := make([]string, 0, len(documents))
 	for name := range documents {
@@ -155,6 +219,20 @@ func documentRevisions(json Node) map[string]int64 {
 	return out
 }
 
+// documentsAtMost is the document revisions held that a set at revision
+// can contain: none is higher than its set's revision, so after the
+// service's revision went down (a 304 that carries no documents) the copies
+// numbered above it are forgotten rather than kept as a floor.
+func documentsAtMost(documents map[string]int64, revision int64) map[string]int64 {
+	out := make(map[string]int64, len(documents))
+	for name, kept := range documents {
+		if kept <= revision {
+			out[name] = kept
+		}
+	}
+	return out
+}
+
 // PipAnswers is a PIP response, keyed without the issuer.
 type PipAnswers struct {
 	answers map[string][]engine.AttributeValue
@@ -180,7 +258,21 @@ func (p *PipAnswers) Resolve(designator engine.Designator) []engine.AttributeVal
 // what it passes until it has installed what comes back: Pep's pull lock is
 // held across the whole pull and the install, so a pull finishing later can
 // never install a set older than the one an earlier pull did.
+//
+// A pull made with no held token (the first) is a FULL pull, and
+// authoritative: what the service sends is installed whatever its
+// revision, and becomes the revision and the document revisions held.
+// PullSet keeps no count of agreeing lower answers between calls, so on
+// its own it never adopts a lower revision after a token is held; Pep's
+// pulls do (RegressionAgreements).
 func PullSet(credential *Credential, base, name string, held *Held) (*PullResult, error) {
+	return pullSet(credential, base, name, held, &regressionStreak{})
+}
+
+// pullSet is PullSet with the caller's streak of agreeing lower answers,
+// which it counts and resets; the caller holds it under the same lock as
+// held, so the count, the compare and the install are one step.
+func pullSet(credential *Credential, base, name string, held *Held, streak *regressionStreak) (*PullResult, error) {
 	policiesURL := base + "/xacml/pep/policies?scope=bound-application&pep=" + quotePath(name)
 	catalogueURL := base + "/xacml/pep/authzen-catalogue"
 	policyToken := ""
@@ -198,16 +290,33 @@ func PullSet(credential *Credential, base, name string, held *Held) (*PullResult
 	var freshRevision *int64
 	var freshDocuments map[string]int64
 	var refused *PolicySetRefusal
+	agreeing := 0
+	adopted, lowered := false, false
 	// raised is a 304 naming a higher revision than the one held: the same
-	// set, now known to be current at that revision. Never lowered.
+	// set, now known to be current at that revision. It is lowered only
+	// after RegressionAgreements answers in a row name the same lower one.
 	var raised *int64
 	told := headerRevision(policiesAnswer.PolicyRevision)
+	full := policyToken == ""
 	havePolicies := false
 	switch {
 	case policiesAnswer.Status == 304 && held != nil:
 		havePolicies = false
-		if told != nil && (held.Revision == nil || *told > *held.Revision) {
+		switch {
+		case told != nil && held.Revision != nil && *told < *held.Revision:
+			// The same set, at a revision lower than the one held: a node
+			// behind, or the service's revision went down. Believed only
+			// when enough answers in a row agree.
+			agreeing = streak.observe(told, policyToken)
+			if agreeing >= RegressionAgreements {
+				raised, lowered = told, true
+				streak.reset()
+			}
+		case told != nil && (held.Revision == nil || *told > *held.Revision):
 			raised = told
+			streak.reset()
+		default:
+			streak.reset()
 		}
 	case policiesAnswer.Status == 503 && answerError(policiesAnswer) == "temporarily_unavailable":
 		return &PullResult{Deferred: true, RetryAfter: retryAfter(policiesAnswer.RetryAfter)}, nil
@@ -228,8 +337,22 @@ func PullSet(credential *Credential, base, name string, held *Held) (*PullResult
 			freshRevision = told
 		}
 		freshDocuments = documentRevisions(json)
-		if refused = AdmitPolicySet(held, freshRevision, freshDocuments); refused != nil {
-			break
+		if full {
+			// A full pull is authoritative: installed whatever its revision.
+			adopted = held != nil && held.Revision != nil && freshRevision != nil && *freshRevision < *held.Revision
+			streak.reset()
+		} else if refused = AdmitPolicySet(held, freshRevision, freshDocuments); refused != nil {
+			agreeing = streak.observe(freshRevision, freshPolicyToken)
+			if agreeing < RegressionAgreements {
+				break
+			}
+			// The service said the same thing RegressionAgreements times in
+			// a row: its revision went down. Its set wins, and its
+			// revisions replace the ones held.
+			adopted = true
+			streak.reset()
+		} else {
+			streak.reset()
 		}
 		policyRows, err = policyDocuments(json)
 		if err != nil {
@@ -267,13 +390,19 @@ func PullSet(credential *Credential, base, name string, held *Held) (*PullResult
 	default:
 		return nil, pullRefusal("the catalogue pull", catalogueAnswer)
 	}
+	if adopted {
+		refused = nil
+	}
 	if !havePolicies && catalogue == nil {
 		if raised != nil {
 			kept := *held
 			kept.Revision = raised
-			return &PullResult{Raised: true, Held: &kept, Refused: refused}, nil
+			if lowered {
+				kept.Documents = documentsAtMost(held.Documents, *raised)
+			}
+			return &PullResult{Raised: !lowered, Lowered: lowered, Held: &kept, Refused: refused, Agreeing: agreeing}, nil
 		}
-		return &PullResult{Changed: false, Refused: refused}, nil
+		return &PullResult{Changed: false, Refused: refused, Agreeing: agreeing}, nil
 	}
 	var compiled *engine.Policies
 	keptPolicy := freshPolicyToken
@@ -290,10 +419,13 @@ func PullSet(credential *Credential, base, name string, held *Held) (*PullResult
 		compiled = held.Policies
 		keptPolicy = held.PolicyToken
 		keptRevision = held.Revision
+		keptDocuments = held.Documents
 		if raised != nil {
 			keptRevision = raised
+			if lowered {
+				keptDocuments = documentsAtMost(held.Documents, *raised)
+			}
 		}
-		keptDocuments = held.Documents
 	}
 	keptCatalogue := catalogue
 	keptCatalogueToken := freshCatalogueToken
@@ -301,7 +433,7 @@ func PullSet(credential *Credential, base, name string, held *Held) (*PullResult
 		keptCatalogue = held.Catalogue
 		keptCatalogueToken = held.CatalogueToken
 	}
-	return &PullResult{Changed: true, Refused: refused, Held: &Held{
+	return &PullResult{Changed: true, Refused: refused, Agreeing: agreeing, Adopted: adopted, Lowered: lowered, Held: &Held{
 		Policies: compiled, Catalogue: keptCatalogue, PolicyToken: keptPolicy,
 		CatalogueToken: keptCatalogueToken, SubjectDesignators: compiled.Designators(engine.AccessSubject),
 		Revision: keptRevision, Documents: keptDocuments,

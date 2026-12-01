@@ -5,6 +5,7 @@ package pep
 
 import (
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -57,6 +58,10 @@ type Pep struct {
 	// background pull never overlap and an older answer can never
 	// replace a newer one.
 	pullMu sync.Mutex
+	// streak counts the policy answers in a row that named the same lower
+	// revision under the same token (RegressionAgreements). Guarded by
+	// pullMu, so the count, the compare and the install are one step.
+	streak regressionStreak
 
 	rootsMu        sync.Mutex
 	catalogueToken string
@@ -632,13 +637,14 @@ func (p *Pep) pullResult() (pullDone, error) {
 		p.heldMu.Lock()
 		current := p.held
 		p.heldMu.Unlock()
-		fresh, err := PullSet(p.credential, p.config.Base(), p.config.Name, current)
+		fresh, err := pullSet(p.credential, p.config.Base(), p.config.Name, current, &p.streak)
 		if err != nil {
 			return pullDone{}, err
 		}
 		if fresh.Deferred {
 			return pullDone{deferred: true, after: fresh.RetryAfter}, nil
 		}
+		p.logRegression(current, fresh)
 		if fresh.Refused != nil {
 			p.counters.inc(&p.counters.pullsRefused)
 			// An older set is a node a moment behind: expected, and not a
@@ -672,6 +678,34 @@ func (p *Pep) pullResult() (pullDone, error) {
 		p.rootsMu.Unlock()
 	}
 	return pullDone{changed: fresh != nil}, nil
+}
+
+// logRegression says, at warn and once per state change, that the PEP
+// started refusing a lower revision (under a given token), and that it
+// adopted one. A refusal repeated on the next poll is not said again.
+func (p *Pep) logRegression(held *Held, fresh *PullResult) {
+	heldRevision := "none"
+	if held != nil && held.Revision != nil {
+		heldRevision = itoa(*held.Revision)
+	}
+	switch {
+	case fresh.Adopted || fresh.Lowered:
+		adopted := "none"
+		if fresh.Held != nil && fresh.Held.Revision != nil {
+			adopted = itoa(*fresh.Held.Revision)
+		}
+		slog.Warn("iya-pep: the policy revision went down and was adopted",
+			"pep", p.config.Name, "held", heldRevision, "adopted", adopted,
+			"why", "the service's revision went down (a restore from backup, or a memory store restarted)")
+	case fresh.Agreeing == 1:
+		refused := "a 304 named a lower Policy-Revision than the one held"
+		if fresh.Refused != nil {
+			refused = fresh.Refused.Message
+		}
+		slog.Warn("iya-pep: refusing an older policy revision",
+			"pep", p.config.Name, "held", heldRevision, "refused", refused,
+			"adoptAfter", RegressionAgreements)
+	}
 }
 
 func (p *Pep) pullCounted() (pullDone, error) {
