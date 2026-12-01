@@ -16,8 +16,10 @@ type Status struct {
 	SyncToken   string
 	// PolicyRevision is local mode's repository revision of the set held
 	// (iya-sts#2352): the one it was installed at, or a higher one a 304
-	// named since; it never goes down. Nil while nothing is held, and from
-	// a service that sends no revisions.
+	// named since. It goes down only when RegressionAgreements answers in a
+	// row agree on a lower one (the service was restored, or its memory
+	// store restarted). Nil while nothing is held, and from a service that
+	// sends no revisions.
 	PolicyRevision             *int64
 	Decisions                  int64
 	Allowed                    int64

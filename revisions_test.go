@@ -347,3 +347,193 @@ func TestAfterA503TheWorkerPullsAgainAtRetryAfter(t *testing.T) {
 		t.Fatal("the new set does not decide")
 	}
 }
+
+// The service's revision goes down legitimately when its database is
+// restored from a backup or a memory store restarts. Before the fix the PEP
+// refused the restored set for ever and kept enforcing the pre-restore
+// policies; now RegressionAgreements answers in a row that agree on the
+// lower revision and token are believed.
+
+// restoreTo makes the stub answer a restored repository: read denied, at
+// revision under token.
+func restoreTo(s *stub, token string, revision int64) {
+	s.update(func(sc *script) {
+		sc.policies = []any{revisionedOrders(false, revision)}
+		sc.policyToken = token
+		sc.policyRevision = revision
+	})
+}
+
+func TestARestoredLowerRevisionIsAdoptedAfterKAgreeingAnswers(t *testing.T) {
+	s := stubAt5(t)
+	p := revisionPep(t, s, "rev-restore")
+	mustPull(t, p)
+	restoreTo(s, "q2", 2)
+	for i := 1; i < RegressionAgreements; i++ {
+		mustPull(t, p)
+		status := p.Status()
+		if status.SyncToken != "p5" || revisionOfStatus(status) != 5 || !p.Decide(alice(""), read42()).IsPermit() {
+			t.Fatalf("answer %d of %d adopted the lower revision early: held %q at %d",
+				i, RegressionAgreements, status.SyncToken, revisionOfStatus(status))
+		}
+	}
+	mustPull(t, p)
+	status := p.Status()
+	if status.SyncToken != "q2" || revisionOfStatus(status) != 2 || status.LastError != "" {
+		t.Fatalf("after %d agreeing answers: held %q at %d, problem %q",
+			RegressionAgreements, status.SyncToken, revisionOfStatus(status), status.LastError)
+	}
+	if p.Decide(alice(""), read42()).IsPermit() {
+		t.Fatal("the pre-restore policy still decides")
+	}
+	// The document revisions were REPLACED, not kept as a floor: the next
+	// change, at 3, sends the policy at 3 (below the 5 held before the
+	// restore) and is installed at once.
+	s.update(func(sc *script) {
+		sc.policies = []any{revisionedOrders(true, 3)}
+		sc.policyToken = "q3"
+		sc.policyRevision = 3
+	})
+	mustPull(t, p)
+	status = p.Status()
+	if status.SyncToken != "q3" || revisionOfStatus(status) != 3 || !p.Decide(alice(""), read42()).IsPermit() {
+		t.Fatalf("the change after the restore: held %q at %d", status.SyncToken, revisionOfStatus(status))
+	}
+}
+
+// A memory store that restarted and kept the same content: the restored
+// set's documents are older than the copies held, and the same rule
+// applies to the whole set.
+func TestARestoredSetWithOnlyOlderDocumentsIsAdoptedAfterKAgreeingAnswers(t *testing.T) {
+	s := stubAt5(t)
+	p := revisionPep(t, s, "rev-restore-docs")
+	mustPull(t, p)
+	// No top-level revision (a service that numbers its rows only), the
+	// policy at 1.
+	answer := scripted{
+		status: 200,
+		body: map[string]any{
+			"syncToken": "m1", "root": "orders", "policies": []any{revisionedOrders(false, 1)},
+			"withheld": []any{}, "note": "",
+		},
+		headers: map[string]string{"ETag": `"m1"`},
+	}
+	for i := 0; i < RegressionAgreements; i++ {
+		s.update(func(sc *script) { sc.policyAnswers = append(sc.policyAnswers, answer) })
+	}
+	for i := 1; i < RegressionAgreements; i++ {
+		mustPull(t, p)
+		if p.Status().SyncToken != "p5" {
+			t.Fatalf("answer %d adopted an older document early", i)
+		}
+	}
+	mustPull(t, p)
+	if status := p.Status(); status.SyncToken != "m1" || status.LastError != "" {
+		t.Fatalf("held %q, problem %q", status.SyncToken, status.LastError)
+	}
+}
+
+// The race guard holds: one stale answer between newer ones is refused
+// each time, and never reaches the count.
+func TestASingleStaleAnswerBetweenNewerOnesIsStillRefused(t *testing.T) {
+	s := stubAt5(t)
+	p := revisionPep(t, s, "rev-stale")
+	mustPull(t, p)
+	stale := revisionedSet("p4", 4, revisionedOrders(false, 4))
+	for n := int64(6); n < 6+3*RegressionAgreements; n++ {
+		s.update(func(sc *script) {
+			sc.policyAnswers = append(sc.policyAnswers, stale, revisionedSet("p"+itoa(n), n, revisionedOrders(true, n)))
+		})
+		mustPull(t, p)
+		if status := p.Status(); status.SyncToken != "p"+itoa(n-1) {
+			t.Fatalf("the stale answer was installed: held %q", status.SyncToken)
+		}
+		mustPull(t, p)
+		if status := p.Status(); status.SyncToken != "p"+itoa(n) || revisionOfStatus(status) != n {
+			t.Fatalf("held %q at %d, want p%d", status.SyncToken, revisionOfStatus(status), n)
+		}
+	}
+	if !p.Decide(alice(""), read42()).IsPermit() {
+		t.Fatal("the stale set decides")
+	}
+}
+
+// Answers that do not agree (another revision, or another token) restart
+// the count, so two nodes behind by different amounts are not a restore.
+func TestLowerAnswersThatDoNotAgreeAreNeverAdopted(t *testing.T) {
+	s := stubAt5(t)
+	p := revisionPep(t, s, "rev-disagree")
+	mustPull(t, p)
+	for i := 0; i < 3*RegressionAgreements; i++ {
+		revision := int64(3 + i%2)
+		s.update(func(sc *script) {
+			sc.policyAnswers = append(sc.policyAnswers,
+				revisionedSet("p"+itoa(revision), revision, revisionedOrders(false, revision)))
+		})
+		mustPull(t, p)
+	}
+	s.update(func(sc *script) {
+		for i := 0; i < RegressionAgreements-1; i++ {
+			sc.policyAnswers = append(sc.policyAnswers, revisionedSet("x"+itoa(int64(i)), 3, revisionedOrders(false, 3)))
+		}
+	})
+	for i := 0; i < RegressionAgreements-1; i++ {
+		mustPull(t, p)
+	}
+	status := p.Status()
+	if status.SyncToken != "p5" || revisionOfStatus(status) != 5 || !p.Decide(alice(""), read42()).IsPermit() {
+		t.Fatalf("answers that did not agree were adopted: held %q at %d", status.SyncToken, revisionOfStatus(status))
+	}
+}
+
+// A pull made with no held token is a full pull, and authoritative: it
+// installs a lower revision at once and replaces the document revisions.
+// The package's own pulls make one only first (there is no public way to
+// drop the token); PullSet makes one for any held set without a token.
+func TestAFullPullInstallsALowerRevisionAtOnce(t *testing.T) {
+	s := stubAt5(t)
+	p := revisionPep(t, s, "rev-full")
+	nine := int64(9)
+	held := &Held{Revision: &nine, Documents: map[string]int64{"orders": 9}}
+	fresh, err := PullSet(p.credential, p.config.Base(), p.config.Name, held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fresh.Changed || !fresh.Adopted || fresh.Refused != nil || fresh.Held == nil {
+		t.Fatalf("changed %v, adopted %v, refused %v", fresh.Changed, fresh.Adopted, fresh.Refused)
+	}
+	if fresh.Held.PolicyToken != "p5" || fresh.Held.Revision == nil || *fresh.Held.Revision != 5 || fresh.Held.Documents["orders"] != 5 {
+		t.Fatalf("held %q at %v, documents %v", fresh.Held.PolicyToken, fresh.Held.Revision, fresh.Held.Documents)
+	}
+}
+
+func TestA304WithALowerRevisionLowersItOnlyAfterKAgreeingAnswers(t *testing.T) {
+	s := stubAt5(t)
+	p := revisionPep(t, s, "rev-304-lower")
+	mustPull(t, p)
+	// The same content, renumbered from 2 after a memory store restarted:
+	// the token is unchanged, so every answer is a 304.
+	s.update(func(sc *script) { sc.policyRevision = 2 })
+	for i := 1; i < RegressionAgreements; i++ {
+		mustPull(t, p)
+		if got := revisionOfStatus(p.Status()); got != 5 {
+			t.Fatalf("answer %d of %d lowered the revision to %d", i, RegressionAgreements, got)
+		}
+	}
+	mustPull(t, p)
+	status := p.Status()
+	if status.SyncToken != "p5" || revisionOfStatus(status) != 2 || status.PullsChanged != 1 {
+		t.Fatalf("held %q at %d, %d changed", status.SyncToken, revisionOfStatus(status), status.PullsChanged)
+	}
+	// The policy held at 5 is forgotten as a floor: the next change at 3
+	// is installed.
+	s.update(func(sc *script) {
+		sc.policies = []any{revisionedOrders(false, 3)}
+		sc.policyToken = "p3"
+		sc.policyRevision = 3
+	})
+	mustPull(t, p)
+	if status := p.Status(); status.SyncToken != "p3" || revisionOfStatus(status) != 3 {
+		t.Fatalf("held %q at %d", status.SyncToken, revisionOfStatus(status))
+	}
+}
