@@ -12,4 +12,9 @@ The embedded remote PEP (`github.com/rcbj/iya-pep-go`, package `pep`) for a Go a
 - **Fail closed.** `Decide` never returns an error for a PEP failure. HTTP 200 is a Permit; everything else is 403. A panic while deciding is Unavailable. Central mode drops cached Permits when an evaluation or a heartbeat fails.
 - **Tests run in the container:** `docker build --target test .`. Go is 1.27. The image is `golang:1.27-bookworm`.
 - **Commits:** author `rcbjBlueMars <9321971+rcbjBlueMars@users.noreply.github.com>`, no Co-Authored-By trailer.
-- **Branches:** work lands on `develop`. Do not create or push `main`. There is no publish workflow.
+- **Branches:** work lands on `develop` through pull requests. `main` is the release branch.
+- **Releasing:** a pull request merged into `main` releases. When `Tests` passes on the merge commit, `.github/workflows/release.yml` runs `.github/scripts/release_decision.py`: the version is `VERSION` when that is ahead of the highest `vX.Y.Z` tag, otherwise one patch above it if a non-test `.go` file, `go.mod` or `go.sum` changed since that tag, otherwise nothing is released. It creates the tag and GitHub Release and asks `proxy.golang.org` to fetch the version. A direct push to `main` releases nothing. `v0.1.0` was released on 2026-12-02.
+
+## Notes another agent kept about this repository
+
+On rcbj's workstation the Grok agent records what it learns about this repository outside the repository: topic files under `~/.grok/memory-v2/` (the iya-sts and id-proto-debugger workspaces hold most of the library and iya-pep notes) and the full text of its sessions in `~/.grok/sessions/session_search.sqlite` (table `session_docs`). Before deciding something was never recorded, search them: `grep -ril TERM ~/.grok/memory-v2/workspaces/*/topics ~/.grok/memory-v2/global/topics`. They may be out of date; check what they say against this repository.
