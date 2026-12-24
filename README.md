@@ -80,6 +80,12 @@ The PEP is a service account with a key of its own: EC P-256, or RSA of 2048 bit
 
 The key is generated where the application runs and never leaves it. Only a certificate request goes to iya-sts: the key is certified, and the PEP bound to its application, with the management API's `issue-pep-credential` (`POST /admin-api/xacml/issue-pep-credential`), after the PEP's entry has joined the realm's remote-PEP group, which makes it a service account. Each library's install script (`configure_iya_sts.py --pep`) runs every step. `KeyThumbprint()` is the key's RFC 7638 thumbprint, so the host library can refuse a configuration where the PEP's key is one of its own (`PEMThumbprint` gives the thumbprint of a PEM key). `ReloadKey()` reads a rotated key at once; otherwise the file is checked every 30 seconds.
 
+### Signatures it makes and verifies
+
+The PEP signs its self-assertion and its DPoP proofs with ES256 or RS256, by the kind of key. It has no post-quantum algorithm: an ML-DSA or composite key is refused as a configuration error.
+
+It verifies no signature itself. The service answers it over TLS, whose server certificate is checked, and it treats its access token as opaque. The host library verifies the signal stream before it calls the PEP. So the realm may sign its tokens in any algorithm, post-quantum ones included, without a change here.
+
 ## Configuration
 
 `FromMap` (or `FromJSON`) reads a library's `pep` section. A member it does not know is refused, JSON keys are camelCase, and a legal zero stays zero. A number must be an integer: `1000.0`, `1e3` and a negative number are refused.
